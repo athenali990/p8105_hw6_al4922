@@ -1,0 +1,103 @@
+---
+title: "p8105_hw6_al4922"
+output: github_document
+date: "2026-11-28"
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(janitor)
+library(broom)
+library(p8105.datasets)
+```
+
+## Problem 1
+
+```{r cleanup}
+homicide_clean <- read_csv("./homicide-data.csv", show_col_types = FALSE) |>
+  clean_names() |>
+  mutate(
+    city_state = str_c(str_trim(city), ", ", str_trim(state)),
+    solved = as.integer(disposition == "Closed by arrest"),
+    victim_age = as.numeric(victim_age)
+  ) |>
+  filter(
+    !city_state %in% c("Dallas, TX", "Phoenix, AZ", "Kansas City, MO", "Tulsa, AL"),
+    victim_race %in% c("White", "Black")
+  )
+homicide_clean
+```
+```{r baltimore}
+baltimore_df <- homicide_clean |>
+  filter(city_state == "Baltimore, MD") |>
+  mutate(
+    victim_sex = fct_relevel(as.factor(victim_sex), "Female"),
+    victim_race = as.factor(victim_race)
+  )
+
+baltimore_glm <- glm(
+  solved ~ victim_age + victim_sex + victim_race,
+  data = baltimore_df,
+  family = binomial(link = "logit")
+)
+
+baltimore_or <- baltimore_glm |>
+  tidy(exponentiate = TRUE, conf.int = TRUE) |>
+  filter(term == "victim_sexMale") |>
+  select(term, estimate, conf.low, conf.high, p.value)
+
+baltimore_or
+```
+
+```{r cities}
+city_ors <- homicide_clean |>
+  mutate(
+    victim_sex = fct_relevel(as.factor(victim_sex), "Female"),
+    victim_race = as.factor(victim_race)
+  ) |>
+  nest(data = -city_state) |>
+  mutate(
+    model = map(
+      data,
+      \(df) glm(
+        solved ~ victim_age + victim_sex + victim_race,
+        data = df,
+        family = binomial(link = "logit")
+      )
+    ),
+    tidied = map(model, \(mod) tidy(mod, exponentiate = TRUE, conf.int = TRUE))
+  ) |>
+  select(city_state, tidied) |>
+  unnest(tidied) |>
+  filter(term == "victim_sexMale") |>
+  select(city_state, estimate, conf.low, conf.high, p.value)
+
+city_ors
+```
+```{r orplots}
+or_plot <- city_ors |>
+  mutate(city_state = fct_reorder(city_state, estimate)) |>
+  ggplot(aes(x = estimate, y = city_state, xmin = conf.low, xmax = conf.high)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50") +
+  geom_pointrange(size = 0.35) +
+  scale_x_log10() +
+  labs(
+    title = "Adjusted Odds Ratios for Solving Homicides (Male vs. Female Victims)",
+    subtitle = "Ordered by estimated odds ratio; dashed line indicates OR = 1 (null)",
+    x = "Adjusted Odds Ratio (log10 scale, 95% CI)",
+    y = NULL
+  ) +
+  theme_minimal()
+
+or_plot
+```
+
+**Problem 1 comment**
+
+Across nearly all cities analyzed, adjusting for victim age and race, the estimated odds of solving a homicide are lower for male victims than for female victims (OR < 1), with New York, NY showing the lowest point estimate and many lower-ranking cities—such as Baton Rouge, LA, Omaha, NE, Cincinnati, OH, Chicago, IL, and Baltimore, MD—having 95% confidence intervals well below 1.0, whereas only a few cities near the top (such as Albuquerque, NM, Stockton, CA, and Fresno, CA) point above 1.0 with wide intervals that cross the null.
+
+## Problem 2
+```{r q2}
+data("weather_df")
+
+```
