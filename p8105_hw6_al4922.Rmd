@@ -10,6 +10,8 @@ library(janitor)
 library(broom)
 library(p8105.datasets)
 library(rsample)
+library(modelr)
+library(purrr)
 ```
 
 ## Problem 1
@@ -210,3 +212,259 @@ boot_ci
 - **$\hat{r}^2$ (`r_squared`):** Across the 5,000 bootstrap resamples, the distribution of $\hat{r}^2$ is unimodal, narrow, and roughly bell-shaped (with a slight left tail), centered around a mean of `r boot_ci |> filter(metric == "r_squared") |> pull(mean_est) |> round(4)` and spanning roughly from `0.88` to `0.94`. This indicates that `tmin` and `prcp` consistently explain about `r boot_ci |> filter(metric == "r_squared") |> pull(mean_est) |> round(3) * 100`% of the variance in daily maximum temperature (`tmax`) with low sampling variability. Using the 2.5% and 97.5% quantiles across all 5,000 resamples, the 95% confidence interval for $\hat{r}^2$ is (`r boot_ci |> filter(metric == "r_squared") |> pull(ci_lower) |> round(4)`, `r boot_ci |> filter(metric == "r_squared") |> pull(ci_upper) |> round(4)`).
 
 - **$\hat{\beta}_1 / \hat{\beta}_2$ (`beta_ratio`):** Unlike $\hat{r}^2$, the bootstrap distribution of the slope ratio $\hat{\beta}_1 / \hat{\beta}_2$ is heavily left-skewed with extreme outliers on both tails. Within the filtered central window (`-3000` to `200`), most estimates are negative—peaking between roughly `-500` and `-300` before tapering sharply toward `-160`, with a long negative tail stretching past `-3000` and a sparse gap near zero. Because the precipitation slope ($\hat{\beta}_2$) is very close to zero in Central Park data, resamples where $\hat{\beta}_2 \approx 0$ produce extreme ratios (pulling the overall sample mean up to `r boot_ci |> filter(metric == "beta_ratio") |> pull(mean_est) |> round(2)`). Using the 2.5% and 97.5% quantiles across all 5,000 bootstrap estimates, the 95% confidence interval for $\hat{\beta}_1 / \hat{\beta}_2$ is (`r boot_ci |> filter(metric == "beta_ratio") |> pull(ci_lower) |> round(2)`, `r boot_ci |> filter(metric == "beta_ratio") |> pull(ci_upper) |> round(2)`).
+
+## Problem 3
+
+```{r clean}
+birthweight_df <- read_csv("birthweight.csv", show_col_types = FALSE) |>
+  clean_names() |>
+  mutate(
+    babysex = factor(
+      babysex,
+      levels = c(1, 2),
+      labels = c("male", "female")
+    ),
+    mrace = factor(
+      mrace,
+      levels = c(1, 2, 3, 4, 8),
+      labels = c("white", "black", "asian", "puerto_rican", "other")
+    ),
+    frace = factor(
+      frace,
+      levels = c(1, 2, 3, 4, 8, 9),
+      labels = c("white", "black", "asian", "puerto_rican", "other", "unknown")
+    ),
+    malform = factor(
+      malform,
+      levels = c(0, 1),
+      labels = c("absent", "present")
+    )
+  )
+
+# Check dimensions and missing values across all variables
+glimpse(birthweight_df)
+
+birthweight_df |>
+  summarize(across(everything(), \(col) sum(is.na(col)))) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = "variable",
+    values_to = "n_missing"
+  ) |>
+  filter(n_missing > 0)
+```
+
+##Model Proposal
+
+```{r proposal}
+# 1. Identify zero-variance columns in birthweight_df
+zero_var_cols <- birthweight_df |>
+  summarize(across(everything(), \(col) n_distinct(col, na.rm = TRUE) <= 1)) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = "variable",
+    values_to = "is_zero_var"
+  ) |>
+  filter(is_zero_var) |>
+  pull(variable)
+
+print(zero_var_cols)
+
+# Helper to fit OLS for a given vector of predictor names
+fit_bw_lm <- function(vars, data = birthweight_df) {
+  form <- as.formula(paste("bwt ~", paste(vars, collapse = " + ")))
+  lm(form, data = data)
+}
+
+# 2. Backward elimination by BIC starting from candidate predictors
+# (excluding zero-variance columns and redundant weight/size terms delwt, ppwt)
+current_vars <- c(
+  "bhead", "blength", "gaweeks", "wtgain", "smoken",
+  "fincome", "ppbmi", "momage", "mheight", "menarche",
+  "parity", "babysex", "mrace", "frace", "malform"
+)
+
+current_mod <- fit_bw_lm(current_vars)
+current_bic <- BIC(current_mod)
+
+bic_history <- tibble(
+  step = 0L,
+  dropped = NA_character_,
+  bic = current_bic
+)
+
+step_num <- 0L
+repeat {
+  if (length(current_vars) <= 1L) break
+
+  candidates <- map(current_vars, \(drop_v) {
+    trial_vars <- setdiff(current_vars, drop_v)
+    trial_mod <- fit_bw_lm(trial_vars)
+    tibble(
+      dropped = drop_v,
+      bic = BIC(trial_mod),
+      vars = list(trial_vars),
+      mod = list(trial_mod)
+    )
+  }) |>
+    list_rbind() |>
+    arrange(bic)
+
+  best_row <- slice_head(candidates, n = 1)
+  best_bic <- pull(best_row, bic)
+
+  if (best_bic < current_bic - 1e-6) {
+    step_num <- step_num + 1L
+    current_vars <- pluck(best_row, "vars", 1)
+    current_mod <- pluck(best_row, "mod", 1)
+    current_bic <- best_bic
+
+    bic_history <- bind_rows(
+      bic_history,
+      tibble(
+        step = step_num,
+        dropped = pull(best_row, dropped),
+        bic = current_bic
+      )
+    )
+  } else {
+    break
+  }
+}
+
+print(bic_history)
+print(current_vars)
+
+# 3. Compute R-squared, adjusted R-squared, and RMSE for final model
+final_metrics <- glance(current_mod) |>
+  select(r.squared, adj.r.squared, BIC) |>
+  mutate(
+    rmse = sqrt(mean(residuals(current_mod)^2))
+  )
+
+print(final_metrics)
+```
+**Regression model proposal:**
+
+My model is mostly data based as most of the variables included in the dataset could very likely be related to birthweight mechanistically. So this is how I came up with a data based model for birthweight: Using empirical patterns in the dataset ($n = `r nrow(birthweight_df) |> scales::comma()`$) after dropping zero-variance columns (`pnumlbw` and `pnumsga`), the predictors for birthweight (`bwt`) were chosen via backward elimination using the Bayesian Information Criterion (BIC), defined as $\text{BIC} = k \ln(n) - 2 \ln(\hat{L})$ where $k$ is the number of parameters, $n$ is the sample size ($\ln(`r nrow(birthweight_df)`) \approx `r log(nrow(birthweight_df)) |> round(2)`$), and $\hat{L}$ is the maximized likelihood—so **lower BIC** indicates a better trade-off between model fit and complexity. Starting from the non-constant candidate predictors (excluding redundant weight/size terms `delwt` and `ppwt`), candidate single-variable drops were evaluated one step at a time and the removal producing the largest BIC reduction was kept until no single drop lowered BIC further: dropping `frace` ($\text{BIC}$ from `r bic_history |> filter(step == 0) |> pull(bic) |> round(2) |> scales::comma()` to `r bic_history |> filter(dropped == "frace") |> pull(bic) |> round(2) |> scales::comma()`), `malform` (to `r bic_history |> filter(dropped == "malform") |> pull(bic) |> round(2) |> scales::comma()`), `momage` (to `r bic_history |> filter(dropped == "momage") |> pull(bic) |> round(2) |> scales::comma()`), `menarche` (to `r bic_history |> filter(dropped == "menarche") |> pull(bic) |> round(2) |> scales::comma()`), `fincome` (to `r bic_history |> filter(dropped == "fincome") |> pull(bic) |> round(2) |> scales::comma()`), and `parity` (to `r bic_history |> filter(dropped == "parity") |> pull(bic) |> round(2) |> scales::comma()`). This leaves `bhead`, `blength`, `gaweeks`, `wtgain`, `smoken`, `ppbmi`, `mheight`, `babysex`, and `mrace` in the final linear model, achieving an adjusted $R^2$ of about `r final_metrics |> pull(adj.r.squared) |> round(3)` and an RMSE of roughly `r final_metrics |> pull(rmse) |> round(1)` g with residuals centered near zero across the main range of fitted birthweights.
+
+Model: 
+$$\text{bwt} = \beta_0 + \beta_1\,\text{bhead} + \beta_2\,\text{blength} + \beta_3\,\text{gaweeks} + \beta_4\,\text{wtgain} + \beta_5\,\text{smoken} + \beta_6\,\text{ppbmi} + \beta_7\,\text{mheight} + \beta_8\,\text{babysex} + \boldsymbol{\beta}_9^\top\,\text{mrace} + \varepsilon$$
+**Plotting and comparing my model with 2 other models**
+
+```{r modelplots}
+bw_bic_mod <- lm(
+  bwt ~ bhead + blength + gaweeks + wtgain + smoken +
+    ppbmi + mheight + babysex + mrace,
+  data = birthweight_df
+)
+
+bw_diag_df <- birthweight_df |>
+  add_predictions(bw_bic_mod, var = "pred") |>
+  add_residuals(bw_bic_mod, var = "resid")
+
+p_resid_fitted <- bw_diag_df |>
+  ggplot(aes(x = pred, y = resid)) +
+  geom_point(alpha = 0.25, size = 1.4, color = "#2c7fb8") +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "#d95f02",
+    linewidth = 0.8
+  ) +
+  geom_smooth(
+    method = "loess",
+    se = FALSE,
+    color = "#1b9e77",
+    linewidth = 1
+  ) +
+  labs(
+    title = "Residuals vs. Fitted Values: BIC-Selected Birthweight Model",
+    subtitle = "Using modelr::add_predictions() and modelr::add_residuals()",
+    x = "Fitted Birthweight (grams)",
+    y = "Residual (grams)"
+  ) +
+  theme_minimal()
+
+p_resid_fitted
+
+# 2. Monte Carlo cross-validation (100 splits, 80/20 train/test) across 3 models
+set.seed(123)
+
+cv_df <- birthweight_df |>
+  crossv_mc(n = 100, test = 0.2) |>
+  mutate(
+    bic_mod = map(
+      train,
+      \(df) {
+        lm(
+          bwt ~ bhead + blength + gaweeks + wtgain + smoken +
+            ppbmi + mheight + babysex + mrace,
+          data = as_tibble(df)
+        )
+      }
+    ),
+    main_mod = map(
+      train,
+      \(df) lm(bwt ~ blength + gaweeks, data = as_tibble(df))
+    ),
+    inter_mod = map(
+      train,
+      \(df) lm(bwt ~ bhead * blength * babysex, data = as_tibble(df))
+    ),
+    rmse_bic = map2_dbl(
+      bic_mod,
+      test,
+      \(mod, df) rmse(mod, as_tibble(df))
+    ),
+    rmse_main = map2_dbl(
+      main_mod,
+      test,
+      \(mod, df) rmse(mod, as_tibble(df))
+    ),
+    rmse_inter = map2_dbl(
+      inter_mod,
+      test,
+      \(mod, df) rmse(mod, as_tibble(df))
+    )
+  )
+
+# 3. Summarize cross-validated RMSE and plot comparison distributions
+cv_summary <- cv_df |>
+  select(.id, rmse_bic, rmse_main, rmse_inter) |>
+  pivot_longer(
+    cols = starts_with("rmse_"),
+    names_to = "model",
+    values_to = "rmse"
+  ) |>
+  mutate(
+    model = recode(
+      model,
+      rmse_bic = "BIC Proposed (9 predictors)",
+      rmse_main = "Length + Gestational Age (main effects)",
+      rmse_inter = "Head * Length * Sex (all interactions)"
+    )
+  )
+
+cv_summary |>
+  group_by(model) |>
+  summarize(
+    mean_rmse = mean(rmse),
+    median_rmse = median(rmse),
+    sd_rmse = sd(rmse),
+    .groups = "drop"
+  )
+
+p_cv_compare <- cv_summary |>
+  ggplot(aes(x = reorder(model, rmse, FUN = median), y = rmse, fill = model)) +
+  geom_boxplot(alpha = 0.75, show.legend = FALSE) +
+  labs(
+    title = "100-Split Monte Carlo Cross-Validated RMSE by Model",
+    x = NULL,
+    y = "Test RMSE (grams)"
+  ) +
+  theme_minimal() +
+  coord_flip()
+
+p_cv_compare
+```
