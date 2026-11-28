@@ -9,6 +9,7 @@ library(tidyverse)
 library(janitor)
 library(broom)
 library(p8105.datasets)
+library(rsample)
 ```
 
 ## Problem 1
@@ -97,7 +98,115 @@ or_plot
 Across nearly all cities analyzed, adjusting for victim age and race, the estimated odds of solving a homicide are lower for male victims than for female victims (OR < 1), with New York, NY showing the lowest point estimate and many lower-ranking cities—such as Baton Rouge, LA, Omaha, NE, Cincinnati, OH, Chicago, IL, and Baltimore, MD—having 95% confidence intervals well below 1.0, whereas only a few cities near the top (such as Albuquerque, NM, Stockton, CA, and Fresno, CA) point above 1.0 with wide intervals that cross the null.
 
 ## Problem 2
-```{r q2}
+```{r filter}
 data("weather_df")
 
+set.seed(123)
+
+central_park_df <- weather_df |>
+  filter(name == "CentralPark_NY") |>
+  drop_na(tmax, tmin, prcp)
+
+boot_results <- central_park_df |>
+  bootstraps(times = 5000) |>
+  mutate(
+    model = map(splits, \(split) lm(tmax ~ tmin + prcp, data = analysis(split))),
+    r_squared = map_dbl(
+      model,
+      \(mod) glance(mod) |> pull(r.squared)
+    ),
+    beta_ratio = map_dbl(
+      model,
+      \(mod) tidy(mod) |>
+        filter(term %in% c("tmin", "prcp")) |>
+        select(term, estimate) |>
+        pivot_wider(names_from = term, values_from = estimate) |>
+        mutate(ratio = tmin / prcp) |>
+        pull(ratio)
+    )
+  ) |>
+  select(id, r_squared, beta_ratio)
 ```
+
+```{r plot}
+
+boot_results |>
+  summarize(
+    r2_q025 = quantile(r_squared, 0.025),
+    r2_med = median(r_squared),
+    r2_q975 = quantile(r_squared, 0.975),
+    ratio_q05 = quantile(beta_ratio, 0.05),
+    ratio_med = median(beta_ratio),
+    ratio_q95 = quantile(beta_ratio, 0.95)
+  )
+
+r2_bounds <- boot_results |>
+  summarize(
+    low = floor(min(r_squared) * 100) / 100,
+    high = ceiling(max(r_squared) * 100) / 100
+  )
+
+r2_breaks <- seq(
+  from = pull(r2_bounds, low),
+  to = pull(r2_bounds, high),
+  by = 0.002
+)
+
+p_r2_detail <- boot_results |>
+  ggplot(aes(x = r_squared)) +
+  geom_histogram(
+    breaks = r2_breaks,
+    fill = "#2c7fb8",
+    color = "white",
+    alpha = 0.85
+  ) +
+  labs(
+    title = expression(Bootstrap ~ Distribution ~ of ~ hat(r)^2 ~ "(binwidth = 0.002)"),
+    x = expression(hat(r)^2),
+    y = "Count"
+  ) +
+  theme_minimal()
+
+p_ratio_detail <- boot_results |>
+  filter(between(beta_ratio, -3000, 200)) |>
+  ggplot(aes(x = beta_ratio)) +
+  geom_histogram(
+    breaks = seq(-3000, 200, by = 20),
+    fill = "#2c7fb8",
+    color = "white",
+    alpha = 0.85
+  ) +
+  labs(
+    title = expression(Bootstrap ~ Distribution ~ of ~ hat(beta)[1] / hat(beta)[2] ~ "(Filtered: -3000 to 200, binwidth = 20)"),
+    x = expression(hat(beta)[1] / hat(beta)[2]),
+    y = "Count"
+  ) +
+  theme_minimal()
+
+p_r2_detail
+p_ratio_detail
+
+```
+
+```{r CI}
+boot_ci <- boot_results |>
+  pivot_longer(
+    cols = c(r_squared, beta_ratio),
+    names_to = "metric",
+    values_to = "estimate"
+  ) |>
+  group_by(metric) |>
+  summarize(
+    mean_est = mean(estimate),
+    ci_lower = quantile(estimate, 0.025),
+    ci_upper = quantile(estimate, 0.975),
+    .groups = "drop"
+  )
+
+boot_ci
+```
+**Problem 2 comment:**
+
+- **$\hat{r}^2$ (`r_squared`):** Across the 5,000 bootstrap resamples, the distribution of $\hat{r}^2$ is unimodal, narrow, and roughly bell-shaped (with a slight left tail), centered around a mean of `r boot_ci |> filter(metric == "r_squared") |> pull(mean_est) |> round(4)` and spanning roughly from `0.88` to `0.94`. This indicates that `tmin` and `prcp` consistently explain about `r boot_ci |> filter(metric == "r_squared") |> pull(mean_est) |> round(3) * 100`% of the variance in daily maximum temperature (`tmax`) with low sampling variability. Using the 2.5% and 97.5% quantiles across all 5,000 resamples, the 95% confidence interval for $\hat{r}^2$ is (`r boot_ci |> filter(metric == "r_squared") |> pull(ci_lower) |> round(4)`, `r boot_ci |> filter(metric == "r_squared") |> pull(ci_upper) |> round(4)`).
+
+- **$\hat{\beta}_1 / \hat{\beta}_2$ (`beta_ratio`):** Unlike $\hat{r}^2$, the bootstrap distribution of the slope ratio $\hat{\beta}_1 / \hat{\beta}_2$ is heavily left-skewed with extreme outliers on both tails. Within the filtered central window (`-3000` to `200`), most estimates are negative—peaking between roughly `-500` and `-300` before tapering sharply toward `-160`, with a long negative tail stretching past `-3000` and a sparse gap near zero. Because the precipitation slope ($\hat{\beta}_2$) is very close to zero in Central Park data, resamples where $\hat{\beta}_2 \approx 0$ produce extreme ratios (pulling the overall sample mean up to `r boot_ci |> filter(metric == "beta_ratio") |> pull(mean_est) |> round(2)`). Using the 2.5% and 97.5% quantiles across all 5,000 bootstrap estimates, the 95% confidence interval for $\hat{\beta}_1 / \hat{\beta}_2$ is (`r boot_ci |> filter(metric == "beta_ratio") |> pull(ci_lower) |> round(2)`, `r boot_ci |> filter(metric == "beta_ratio") |> pull(ci_upper) |> round(2)`).
