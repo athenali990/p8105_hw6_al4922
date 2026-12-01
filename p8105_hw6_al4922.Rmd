@@ -12,6 +12,7 @@ library(p8105.datasets)
 library(rsample)
 library(modelr)
 library(purrr)
+library(patchwork)
 ```
 
 ## Problem 1
@@ -169,6 +170,36 @@ p_r2_detail <- boot_results |>
   ) +
   theme_minimal()
 
+# Plot full negative range down to min_val (~ -801321.7) up to 200 with ~80 bins
+tail_span <- boot_results |>
+  filter(beta_ratio <= 200) |>
+  summarize(
+    low = floor(min(beta_ratio) / 1000) * 1000,
+    high = 200,
+    step = ceiling((200 - floor(min(beta_ratio) / 1000) * 1000) / 80 / 100) * 100
+  )
+
+p_full_left_tail <- boot_results |>
+  filter(beta_ratio <= pull(tail_span, high)) |>
+  ggplot(aes(x = beta_ratio)) +
+  geom_histogram(
+    breaks = seq(
+      from = pull(tail_span, low),
+      to = pull(tail_span, high),
+      by = pull(tail_span, step)
+    ),
+    fill = "#2c7fb8",
+    color = "white",
+    alpha = 0.85
+  ) +
+  labs(
+    title = expression(Full ~ Left ~ Tail ~ of ~ Bootstrap ~ hat(beta)[1] / hat(beta)[2]),
+    subtitle = "Includes all values down to minimum (-801,321.7) with ~80 bins",
+    x = expression(hat(beta)[1] / hat(beta)[2]),
+    y = "Count"
+  ) +
+  theme_minimal()
+
 p_ratio_detail <- boot_results |>
   filter(between(beta_ratio, -3000, 200)) |>
   ggplot(aes(x = beta_ratio)) +
@@ -186,6 +217,7 @@ p_ratio_detail <- boot_results |>
   theme_minimal()
 
 p_r2_detail
+p_full_left_tail
 p_ratio_detail
 
 ```
@@ -211,7 +243,11 @@ boot_ci
 
 - **$\hat{r}^2$ (`r_squared`):** Across the 5,000 bootstrap resamples, the distribution of $\hat{r}^2$ is unimodal, narrow, and roughly bell-shaped (with a slight left tail), centered around a mean of `r boot_ci |> filter(metric == "r_squared") |> pull(mean_est) |> round(4)` and spanning roughly from `0.88` to `0.94`. This indicates that `tmin` and `prcp` consistently explain about `r boot_ci |> filter(metric == "r_squared") |> pull(mean_est) |> round(3) * 100`% of the variance in daily maximum temperature (`tmax`) with low sampling variability. Using the 2.5% and 97.5% quantiles across all 5,000 resamples, the 95% confidence interval for $\hat{r}^2$ is (`r boot_ci |> filter(metric == "r_squared") |> pull(ci_lower) |> round(4)`, `r boot_ci |> filter(metric == "r_squared") |> pull(ci_upper) |> round(4)`).
 
-- **$\hat{\beta}_1 / \hat{\beta}_2$ (`beta_ratio`):** Unlike $\hat{r}^2$, the bootstrap distribution of the slope ratio $\hat{\beta}_1 / \hat{\beta}_2$ is heavily left-skewed with extreme outliers on both tails. Within the filtered central window (`-3000` to `200`), most estimates are negative—peaking between roughly `-500` and `-300` before tapering sharply toward `-160`, with a long negative tail stretching past `-3000` and a sparse gap near zero. Because the precipitation slope ($\hat{\beta}_2$) is very close to zero in Central Park data, resamples where $\hat{\beta}_2 \approx 0$ produce extreme ratios (pulling the overall sample mean up to `r boot_ci |> filter(metric == "beta_ratio") |> pull(mean_est) |> round(2)`). Using the 2.5% and 97.5% quantiles across all 5,000 bootstrap estimates, the 95% confidence interval for $\hat{\beta}_1 / \hat{\beta}_2$ is (`r boot_ci |> filter(metric == "beta_ratio") |> pull(ci_lower) |> round(2)`, `r boot_ci |> filter(metric == "beta_ratio") |> pull(ci_upper) |> round(2)`).
+- **$\hat{\beta}_1 / \hat{\beta}_2$ (`beta_ratio`):** Unlike $\hat{r}^2$, the bootstrap distribution of the slope ratio $\hat{\beta}_1 / \hat{\beta}_2$ is heavily skewed with extreme tail values, which is why two complementary views are shown:
+  - **Full negative range (`p_full_left_tail`, down to `-801,321.7` up to `200`):** Shows the extreme scale of the negative tail caused by resamples where the estimated precipitation slope ($\hat{\beta}_2$) is near zero, compressing most of the bulk into the upper end of the range while exposing severe negative outliers.
+  - **Zoomed central distribution (`p_ratio_detail`, filtered to `-3000` to `200`, `binwidth = 20`):** Reveals the shape of the main cluster clearly—most estimates are negative, peaking roughly between `-500` and `-300` before dropping off sharply toward `-160`, with a long negative tail extending past `-3000` and a sparse gap near zero.
+
+  Because division by $\hat{\beta}_2 \approx 0$ produces huge positive and negative spikes across the 5,000 resamples, the overall bootstrap mean shifts to `r boot_ci |> filter(metric == "beta_ratio") |> pull(mean_est) |> round(2)`, and the 2.5% and 97.5% quantile 95% confidence interval for $\hat{\beta}_1 / \hat{\beta}_2$ is (`r boot_ci |> filter(metric == "beta_ratio") |> pull(ci_lower) |> round(2)`, `r boot_ci |> filter(metric == "beta_ratio") |> pull(ci_upper) |> round(2)`).
 
 ## Problem 3
 
@@ -254,7 +290,7 @@ birthweight_df |>
   filter(n_missing > 0)
 ```
 
-##Model Proposal
+## Model Proposal
 
 ```{r proposal}
 # 1. Identify zero-variance columns in birthweight_df
@@ -343,6 +379,8 @@ final_metrics <- glance(current_mod) |>
   )
 
 print(final_metrics)
+
+bw_bic_mod <- current_mod
 ```
 **Regression model proposal:**
 
@@ -352,7 +390,32 @@ Model:
 $$\text{bwt} = \beta_0 + \beta_1\,\text{bhead} + \beta_2\,\text{blength} + \beta_3\,\text{gaweeks} + \beta_4\,\text{wtgain} + \beta_5\,\text{smoken} + \beta_6\,\text{ppbmi} + \beta_7\,\text{mheight} + \beta_8\,\text{babysex} + \boldsymbol{\beta}_9^\top\,\text{mrace} + \varepsilon$$
 **Plotting and comparing my model with 2 other models**
 
+**Modeling Process and Diagnostics:**
+To build a parsimonious predictive model, zero-variance variables (`pnumlbw` and `pnumsga`) and redundant maternal weight terms (`delwt` and `ppwt`) were first excluded from the cleaned dataset ($n = `r nrow(birthweight_df) |> scales::comma()`$). Starting from the remaining 15 candidate predictors, backward elimination was performed using the Bayesian Information Criterion ($\text{BIC} = k\ln(n) - 2\ln(\hat{L})$), sequentially removing the variable whose exclusion produced the largest drop in BIC until no further reduction was possible. This process eliminated `frace`, `malform`, `momage`, `menarche`, `fincome`, and `parity`, retaining 9 predictors (`bhead`, `blength`, `gaweeks`, `wtgain`, `smoken`, `ppbmi`, `mheight`, `babysex`, and `mrace`) with an adjusted $R^2$ of `r final_metrics |> pull(adj.r.squared) |> round(3)` and an in-sample RMSE of `r final_metrics |> pull(rmse) |> round(1)` g. In the residuals-versus-fitted plot, residuals cluster symmetrically around zero across the bulk of fitted birthweights (~2,500–4,000 g), with only mild curvature at extreme low fitted values driven by a handful of high-residual outliers.
+
 ```{r modelplots}
+# 1. Observed vs. Fitted Birthweight across all 9 predictors
+p_obs_fitted <- birthweight_df |>
+  add_predictions(bw_bic_mod, var = "pred") |>
+  ggplot(aes(x = pred, y = bwt)) +
+  geom_point(alpha = 0.22, size = 1.4, color = "#2c7fb8") +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "#d95f02",
+    linewidth = 0.9
+  ) +
+  labs(
+    title = "Observed vs. Fitted Birthweight",
+    subtitle = "Dashed line indicates 1:1 agreement (y = x)",
+    x = "Fitted Birthweight (grams)",
+    y = "Observed Birthweight (grams)"
+  ) +
+  theme_minimal()
+
+p_obs_fitted
+
 bw_bic_mod <- lm(
   bwt ~ bhead + blength + gaweeks + wtgain + smoken +
     ppbmi + mheight + babysex + mrace,
@@ -387,8 +450,66 @@ p_resid_fitted <- bw_diag_df |>
   theme_minimal()
 
 p_resid_fitted
+```
 
-# 2. Monte Carlo cross-validation (100 splits, 80/20 train/test) across 3 models
+
+**Observed vs. Fitted Birthweight Comment:**
+Points align tightly along the dashed $1:1$ line across the bulk of deliveries ($\text{Adj. } R^2 = 0.717$, $\text{RMSE} = 272.2\text{ g}$), confirming strong overall calibration except for a handful of extreme premature/low-birthweight observations in the lower tail.
+
+**Residuals vs. Fitted Values for Proposed Model Comment:**
+Across the main range of fitted birthweights (roughly $2,000\text{ g}$ to $4,000\text{ g}$), the residuals form a dense, fairly symmetric cloud centered around the horizontal zero line with roughly constant vertical spread ($\pm 1,000\text{ g}$), indicating that linearity and homoscedasticity hold reasonably well for typical full-term deliveries. However, at very low fitted values (below $\sim 1,500\text{ g}$, including a few impossible negative predictions near $0\text{ g}$), the LOESS smooth curves sharply upward and several large positive outliers appear (exceeding $+1,000\text{ g}$ to $+2,300\text{ g}$), showing that the additive linear model systematically underpredicts birthweight for extreme low-birthweight or premature cases and could benefit from non-linear or interaction terms in that lower tail.
+
+
+```{r comparison}
+bw_main_mod <- lm(bwt ~ blength + gaweeks, data = birthweight_df)
+bw_inter_mod <- lm(bwt ~ bhead * blength * babysex, data = birthweight_df)
+
+obs_fitted_df <- birthweight_df |>
+  add_predictions(bw_bic_mod, var = "BIC Proposed (9 predictors)") |>
+  add_predictions(bw_main_mod, var = "Length + Gestational Age (main effects)") |>
+  add_predictions(bw_inter_mod, var = "Head * Length * Sex (all interactions)") |>
+  pivot_longer(
+    cols = c(
+      "BIC Proposed (9 predictors)",
+      "Length + Gestational Age (main effects)",
+      "Head * Length * Sex (all interactions)"
+    ),
+    names_to = "model",
+    values_to = "fitted_bwt"
+  ) |>
+  mutate(
+    model = factor(
+      model,
+      levels = c(
+        "BIC Proposed (9 predictors)",
+        "Length + Gestational Age (main effects)",
+        "Head * Length * Sex (all interactions)"
+      )
+    )
+  )
+
+p_obs_vs_fitted_3 <- obs_fitted_df |>
+  ggplot(aes(x = fitted_bwt, y = bwt, color = model)) +
+  geom_point(alpha = 0.22, size = 1.2, show.legend = FALSE) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "grey20",
+    linewidth = 0.8
+  ) +
+  facet_wrap(~ model, nrow = 1) +
+  labs(
+    title = "Observed vs. Fitted Birthweight Across Candidate Models",
+    subtitle = "Dashed line indicates 1:1 agreement (y = x)",
+    x = "Fitted Birthweight (grams)",
+    y = "Observed Birthweight (grams)"
+  ) +
+  theme_minimal()
+
+p_obs_vs_fitted_3
+
+# Monte Carlo cross-validation (100 splits, 80/20 train/test) across 3 models
 set.seed(123)
 
 cv_df <- birthweight_df |>
@@ -429,7 +550,7 @@ cv_df <- birthweight_df |>
     )
   )
 
-# 3. Summarize cross-validated RMSE and plot comparison distributions
+# Summarize cross-validated RMSE and plot comparison distributions
 cv_summary <- cv_df |>
   select(.id, rmse_bic, rmse_main, rmse_inter) |>
   pivot_longer(
@@ -468,3 +589,7 @@ p_cv_compare <- cv_summary |>
 
 p_cv_compare
 ```
+
+**Problem 3 comment:**
+
+In the observed-versus-fitted panels (`p_obs_vs_fitted_3`), predictions from the **BIC Proposed (9 predictors)** model cluster most tightly around the $1:1$ reference line across the main range of birthweights, followed closely by the **Head * Length * Sex (all interactions)** model, whereas the **Length + Gestational Age (main effects)** model displays noticeably wider vertical dispersion and larger tail deviations. Across `r nrow(cv_df)` 80/20 Monte Carlo cross-validation splits (`p_cv_compare`), the **BIC Proposed (9 predictors)** model achieves the lowest out-of-sample test RMSE with a mean of `r cv_summary |> filter(model == "BIC Proposed (9 predictors)") |> summarize(m = mean(rmse)) |> pull(m) |> round(1)` g (median `r cv_summary |> filter(model == "BIC Proposed (9 predictors)") |> summarize(m = median(rmse)) |> pull(m) |> round(1)` g, SD `r cv_summary |> filter(model == "BIC Proposed (9 predictors)") |> summarize(s = sd(rmse)) |> pull(s) |> round(1)` g), outperforming **Head * Length * Sex (all interactions)** (mean `r cv_summary |> filter(model == "Head * Length * Sex (all interactions)") |> summarize(m = mean(rmse)) |> pull(m) |> round(1)` g, median `r cv_summary |> filter(model == "Head * Length * Sex (all interactions)") |> summarize(m = median(rmse)) |> pull(m) |> round(1)` g, SD `r cv_summary |> filter(model == "Head * Length * Sex (all interactions)") |> summarize(s = sd(rmse)) |> pull(s) |> round(1)` g) and substantially improving upon **Length + Gestational Age (main effects)** (mean `r cv_summary |> filter(model == "Length + Gestational Age (main effects)") |> summarize(m = mean(rmse)) |> pull(m) |> round(1)` g, median `r cv_summary |> filter(model == "Length + Gestational Age (main effects)") |> summarize(m = median(rmse)) |> pull(m) |> round(1)` g, SD `r cv_summary |> filter(model == "Length + Gestational Age (main effects)") |> summarize(s = sd(rmse)) |> pull(s) |> round(1)` g).
